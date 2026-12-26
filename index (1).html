@@ -1,0 +1,248 @@
+<!doctype html><html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Mein Regal</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#2e1d10;color:#f3e6c8;font:16px system-ui,sans-serif;padding-bottom:110px}
+header{flex-wrap:wrap;position:sticky;top:0;z-index:2;background:#5a3a22;padding:calc(10px + env(safe-area-inset-top)) 10px 10px;display:flex;gap:8px;box-shadow:0 4px 12px #0008}
+input,select,button{font:inherit;min-height:44px;border-radius:10px;border:1px solid #bfa77e;background:#fffdf6;color:#2b1d12;padding:0 12px}
+#q{flex:1;min-width:0}header select{flex:1}header .br{width:100%;display:flex;gap:8px}button{cursor:pointer;font-weight:600}
+:root{--k:#2b1d12}
+#shelf{padding:8px;max-width:720px;margin:auto}
+h3{margin:0}details{margin-bottom:8px}summary,.head{background:#5a3a22;padding:12px;border-radius:8px;font:700 17px Georgia,serif;cursor:pointer;border-bottom:3px solid #c8a24a}
+summary small,.head small{display:block;font:13px system-ui;color:#e8cf96}
+.r{display:flex;gap:10px;width:100%;text-align:left;align-items:center;margin-top:3px;background:#f7f1e3;border-width:0 0 0 9px;border-style:solid;padding:8px 10px;font-weight:400}
+.r b{min-width:28px}.r span{flex:1}.r small{display:block;color:#6d5a44}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;gap:10px;padding:12px 12px calc(12px + env(safe-area-inset-bottom));background:linear-gradient(#0000,#1d1107 40%)}
+.main{flex:1;min-height:60px;background:#7a2e2e;color:#fff7ea;font-size:19px;border-color:#c8a24a}
+dialog{border:0;border-radius:16px;padding:18px;width:min(94vw,460px);background:#f7f1e3;color:#2b1d12}
+dialog::backdrop{background:#000a}
+.col{display:flex;flex-direction:column;gap:10px}video{width:100%;border-radius:10px}[hidden]{display:none!important}
+</style></head><body>
+<header><input id="q" type="search" placeholder="Suchen" aria-label="Suchen">
+<button id="menu" aria-label="Menü">☰</button><div class="br"><select id="view" aria-label="Ansicht"><option value="group">Nach Serien</option><option value="all">Alle durchgehend</option></select>
+<select id="sort" aria-label="Sortieren"><option value="number">Nummer</option><option value="author">Autor</option><option value="year">Jahr</option><option value="title">Titel</option><option value="new">Neueste</option><option value="unread">Ungelesen</option></select>
+<button id="pick">Auswählen</button></div></header>
+<main id="shelf"></main>
+<nav><button class="main" id="assign" hidden></button><button class="main" id="scan">Scannen</button><button id="type">Eintippen</button></nav>
+<dialog id="dlg"><div class="col" id="body"></div><p><button id="close">Schließen</button></p></dialog>
+<script>
+"use strict";
+function dnbSearch(cql, maxRecords) {
+  var url = "https://services.dnb.de/sru/dnb?version=1.1&operation=searchRetrieve" +
+    "&query=" + encodeURIComponent(cql) +
+    "&recordSchema=MARC21-xml&maximumRecords=" + maxRecords;
+  return fetch(url).then(function (res) {
+    if (!res.ok) throw new Error("DNB antwortet mit " + res.status);
+    return res.text();
+  }).then(function (xml) {
+    var doc = new DOMParser().parseFromString(xml, "text/xml");
+    var records = $all("record", doc).filter(function (r) {
+      return r.getAttribute("type") === "Bibliographic" || r.querySelector("datafield");
+    });
+    /* Äußeres SRU-<record> enthält das MARC-<record>; nur letztere zählen */
+    var marc = records.filter(function (r) {
+      return !r.querySelector("record");
+    });
+    return marc.map(marcFields).map(marcToBook).filter(Boolean);
+  });
+}
+function cleanCode(raw) { return String(raw || "").replace(/[^0-9Xx]/g, "").toUpperCase(); }
+function isbn10To13(isbn10) {
+  if (isbn10.length !== 10) return "";
+  var core = "978" + isbn10.slice(0, 9), sum = 0, i;
+  for (i = 0; i < 12; i++) sum += Number(core[i]) * (i % 2 === 0 ? 1 : 3);
+  return core + String((10 - (sum % 10)) % 10);
+}
+function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+function marcFields(recordEl) {
+  var fields = [];
+  $all("datafield", recordEl).forEach(function (df) {
+    var subs = {};
+    $all("subfield", df).forEach(function (sf) {
+      var code = sf.getAttribute("code");
+      if (!subs[code]) subs[code] = [];
+      subs[code].push(sf.textContent.replace(/[\u0098\u009c]/g, "").trim());
+    });
+    fields.push({ tag: df.getAttribute("tag"), subs: subs });
+  });
+  return fields;
+}
+function marcToBook(fields) {
+  var title = cleanTitle(firstSub(fields, "245", "a"));
+  if (!title) return null;
+  var author = flipName(firstSub(fields, "100", "a"));
+  if (!author) {
+    for (var i = 0; i < fields.length; i++) {
+      var f = fields[i];
+      if (f.tag === "700" && (f.subs.e && f.subs.e[0] || "").indexOf("Verfasser") !== -1) {
+        author = flipName(f.subs.a && f.subs.a[0]);
+        break;
+      }
+    }
+  }
+  var yearMatch = (firstSub(fields, "264", "c") || firstSub(fields, "260", "c")).match(/(\d{4})/);
+  var pagesMatch = firstSub(fields, "300", "a").replace(/\./g, "").match(/(\d+)\s*(?:Seiten|S\b)/);
+  var isbn13 = "", isbn10 = "";
+  fields.filter(function (x) { return x.tag === "020"; }).forEach(function (x) {
+    var a = cleanCode(x.subs.a && x.subs.a[0]);
+    if (a.length === 13 && !isbn13) isbn13 = a;
+    if (a.length === 10 && !isbn10) isbn10 = a;
+  });
+  if (!isbn13) {
+    var f024 = cleanCode(firstSub(fields, "024", "a"));
+    if (f024.length === 13) isbn13 = f024;
+  }
+  if (!isbn13 && isbn10) isbn13 = isbn10To13(isbn10);
+  var series = firstSub(fields, "490", "a");
+  var volume = firstSub(fields, "490", "v");
+  if (!series) {
+    for (var j = 0; j < fields.length; j++) {
+      if (fields[j].tag === "800" || fields[j].tag === "830") {
+        series = (fields[j].subs.t && fields[j].subs.t[0]) ||
+                 (fields[j].subs.a && fields[j].subs.a[0]) || "";
+        volume = (fields[j].subs.v && fields[j].subs.v[0]) || volume;
+        break;
+      }
+    }
+  }
+  series = cleanTitle(series.replace(/^[^\wÄÖÜäöü]+/, ""));
+  volume = String(volume || "").replace(/^(Band|Bd\.?|Vol\.?|Teil)\s*/i, "").trim();
+  /* Verlagsreihen (rororo, dtv …) sind keine Buchserien */
+  var publisherSeries =
+    /^(rororo|dtv|suhrkamp|reclam|insel taschenbuch|fischer taschenbuch|goldmann|heyne|knaur|piper|rowohlt|carlsen taschenbuch|arena taschenbuch|ravensburger taschenbuch|cbj|cbt|ullstein|btb|atb|aufbau taschenbuch|diogenes detebe|detebe|edition suhrkamp|suhrkamp taschenbuch)/i.test(series) ||
+    Number(volume) >= 1000;
+  if (publisherSeries) { series = ""; volume = ""; }
+  return {
+    title: title,
+    subtitle: cleanTitle(firstSub(fields, "245", "b")),
+    author: author,
+    isbn: isbn13,
+    publisher: cleanTitle(firstSub(fields, "264", "b") || firstSub(fields, "260", "b")),
+    year: yearMatch ? Number(yearMatch[1]) : "",
+    pages: pagesMatch ? Number(pagesMatch[1]) : "",
+    series: series,
+    volume: volume,
+    cover: isbn13 ? "https://covers.openlibrary.org/b/isbn/" + isbn13 + "-L.jpg?default=false" : ""
+  };
+}
+function firstSub(fields, tag, code) {
+  for (var i = 0; i < fields.length; i++) {
+    if (fields[i].tag === tag && fields[i].subs[code] && fields[i].subs[code][0]) {
+      return fields[i].subs[code][0];
+    }
+  }
+  return "";
+}
+function flipName(name) {
+  var parts = String(name || "").split(",").map(function (p) { return p.trim(); });
+  if (parts.length === 2 && parts[0] && parts[1]) return parts[1] + " " + parts[0];
+  return String(name || "").trim();
+}
+function cleanTitle(t) { return String(t || "").replace(/\s*[/:;,]\s*$/, "").trim(); }
+function $(sel, root) { return (root || document).querySelector(sel); }
+
+const KEY="mein-regal-v2";let books=[],stream=null,locked=false;
+try{books=JSON.parse(localStorage.getItem(KEY)||"[]")}catch(e){locked=true}
+const $id=i=>document.getElementById(i),dlg=$id("dlg"),body=$id("body");
+function save(){render();if(locked)return alert("Gespeicherte Daten sind nicht lesbar, es wird nichts überschrieben.");try{localStorage.setItem(KEY,JSON.stringify(books))}catch(e){alert("Speichern fehlgeschlagen.")}}
+function el(tag,text,props){const n=document.createElement(tag);n.textContent=text||"";Object.assign(n,props);return n}
+function add(...n){body.append(...n)}
+function open(title){stop();body.replaceChildren(el("h2",title));if(!dlg.open)dlg.showModal()}
+function stop(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null}
+dlg.onclose=stop;$id("close").onclick=()=>dlg.close();
+const surname=a=>!a?"":a.includes(",")?a:a.trim().split(" ").pop()+" "+a;
+const de=(a,b)=>String(a||"").localeCompare(String(b||""),"de",{numeric:true});
+const num=b=>parseFloat(String(b.volume||"").replace(",","."))||9999;
+const inSeries=(a,b)=>num(a)-num(b)||de(a.title,b.title);
+const hue=t=>[...t].reduce((h,c)=>(h*31+c.charCodeAt(0))%360,7);
+const names=k=>[...new Set(books.map(b=>b[k]).filter(Boolean))].sort(de);
+const closed=new Set();let keep="",picked=null;
+function row(b,inside){
+ const n=el("button","",{className:"r",onclick:()=>{if(!picked)return edit(b);picked.has(b)?picked.delete(b):picked.add(b);render()}});if(picked)n.append(el("i",picked.has(b)?"☑":"☐"));n.style.borderColor=`hsl(${hue(b.series||b.title)} 45% 32%)`;
+ const t=el("span",b.title);t.append(el("small",[b.author,inside?"":b.series&&b.series+(b.volume?" "+b.volume:""),b.year].filter(Boolean).join(" · ")));
+ if(inside)n.append(el("b",(b.volume||"–")+(b.guess?"?":"")));n.append(t,el("i",b.read?"✓":""));return n}
+function render(){
+ const s=$id("sort").value,grouped=$id("view").value==="group",q=$id("q").value.toLowerCase().trim(),shelf=$id("shelf");$id("pick").textContent=picked?"Abbrechen":"Auswählen";$id("assign").hidden=!picked;$id("assign").textContent="Serie zuordnen ("+(picked?picked.size:0)+")";$id("scan").hidden=$id("type").hidden=!!picked;
+ const list=books.filter(b=>[b.title,b.author,b.series,b.isbn,b.publisher].join(" ").toLowerCase().includes(q));
+ const au=(a,b)=>de(surname(a.author),surname(b.author)),yr=(a,b)=>(a.year||9999)-(b.year||9999),nr=(a,b)=>num(a)-num(b),ti=(a,b)=>de(a.title,b.title);
+ const chain=(...f)=>(a,b)=>{for(const c of f){const r=c(a,b);if(r)return r}return 0};
+ const by={number:chain(nr,(a,b)=>de(a.series,b.series),ti),author:chain(au,yr,nr,ti),year:chain(yr,au,nr,ti),title:chain(ti,au),new:(a,b)=>b.added-a.added,unread:chain((a,b)=>!!a.read-!!b.read,nr,ti)};
+ list.sort(by[s]);shelf.replaceChildren();
+ if(!list.length)return shelf.append(el("p",books.length?"Nichts gefunden.":"Noch keine Bücher. Scanne dein erstes.",{id:"empty"}));
+ if(!grouped)return shelf.append(...list.map(b=>row(b)));
+ for(const name of [...new Set(list.map(b=>b.series||""))].sort((a,b)=>!a-!b||de(a,b))){
+  const part=list.filter(b=>(b.series||"")===name);
+  const all=books.filter(b=>(b.series||"")===name),have=new Set(all.map(num).filter(n=>n<1000)),gaps=[];
+  if(name)for(let i=1;i<Math.max(0,...have);i++)if(!have.has(i))gaps.push(i);
+  const d=el("details","",{open:!!q||!closed.has(name)}),h=el("summary",name||"Einzelbücher");
+  h.append(el("small",all.length+" Bücher · "+all.filter(b=>b.read).length+" gelesen"+(gaps.length?" · fehlt: "+gaps.slice(0,12).join(", ")+(gaps.length>12?" …":""):"")));
+  h.onclick=()=>{d.open?closed.add(name):closed.delete(name)};
+  d.append(h,...part.map(b=>row(b,!!name)));shelf.append(d)}
+}
+function suggest(input,key){const id="l-"+key;document.getElementById(id)?.remove();const l=el("datalist","",{id});l.append(...names(key).map(v=>el("option","",{value:v})));input.setAttribute("list",id);add(l)}
+function insert(h,form){
+ if(h.isbn&&books.some(x=>x.isbn===h.isbn))return "Schon vorhanden: "+h.title;
+ const b={...h,added:Date.now()};
+ if(keep&&(!form||b.series===keep)){const same=books.filter(x=>x.series===keep);const own=b.series===keep&&b.volume;b.series=keep;
+  if(!own){b.volume=String(Math.floor(Math.max(0,...same.map(num).filter(n=>n<1000)))+1);b.guess=true}}
+ books.push(b);save();return "✓ "+b.title+(b.series?" · "+b.series+" "+(b.volume||"")+(b.guess?" (Nummer geschätzt)":""):"")}
+function keepField(){const i=el("input","",{placeholder:"Serie merken (freiwillig)",value:keep,oninput:()=>keep=i.value.trim()});add(i);suggest(i,"series")}
+function edit(b,isNew,note){
+ open(isNew?"Prüfen und speichern":"Buch bearbeiten");if(note)add(el("p",note));const f={};
+ for(const [k,label] of [["title","Titel"],["author","Autor"],["series","Serie"],["volume","Band"],["year","Jahr"],["publisher","Verlag"],["pages","Seiten"],["isbn","ISBN"]]){
+  f[k]=el("input","",{value:b[k]||""});const w=el("label",label,{className:"col"});w.append(f[k]);add(w);if(k==="series"||k==="author")suggest(f[k],k)}
+ const r=el("input","",{type:"checkbox",checked:!!b.read}),w=el("label","Gelesen ");w.append(r);add(w,
+ el("button","Speichern",{className:"main",onclick:()=>{if(!f.title.value.trim())return;const old=b.volume||"";for(const k in f)b[k]=f[k].value.trim();if(b.volume!==old)delete b.guess;b.read=r.checked;if(!isNew){save();return dlg.close()}const m=insert(b,true);manual();body.prepend(el("p",m))}}),
+ isNew?"":el("button","Löschen",{onclick:()=>{if(confirm("Wirklich löschen?")){books=books.filter(x=>x!==b);save();dlg.close()}}}))}
+async function lookup(isbn){
+ let hit=null,failed=false;
+ try{hit=(await dnbSearch("NUM="+isbn,1))[0]||null}catch(e){failed=true}
+ if(!hit||!hit.title||!hit.author||!hit.year||!hit.pages||!hit.publisher){
+  try{const v=(await(await fetch("https://www.googleapis.com/books/v1/volumes?q=isbn:"+isbn)).json()).items?.[0]?.volumeInfo;
+   if(v){const g={title:v.title,author:v.authors?.join(", "),publisher:v.publisher,year:parseInt(v.publishedDate)||"",pages:v.pageCount||""};
+    hit=hit||{};for(const k in g)if(!hit[k]&&g[k])hit[k]=g[k]}}
+  catch(e){failed=true}}
+ if(hit)return{...hit,isbn};if(failed)throw new Error("Suche nicht erreichbar");return null}
+function manual(value){
+ open("Buch eintippen");keepField();
+ const i=el("input","",{placeholder:"ISBN-Nummer oder Titel",value:value||""}),out=el("div","",{className:"col"});
+ const go=async()=>{
+  const v=i.value.trim();if(!v)return;const code=cleanCode(v),num=/^(\d{13}|\d{9}[\dXx])$/.test(code);
+  const isbn=num?(code.length===10?isbn10To13(code):code):"";
+  out.replaceChildren(el("p","Suche …"));let hits=[],err="";
+  if(num){let h=null,note="";try{h=await lookup(isbn);if(!h)note="Kein Treffer. Bitte selbst ausfüllen."}catch(e){note="Die Suche geht gerade nicht."}
+   if(!dlg.open||!i.isConnected)return;if(keep)h={...h,series:keep};return edit({title:"",...h,isbn},true,note)}
+  try{hits=await dnbSearch(v.replace(/["=]/g," ").split(/\s+/).filter(Boolean).map(w=>`WOE="${w}"`).join(" and "),8)}
+  catch(e){err="Die Suche geht gerade nicht. "}
+  out.replaceChildren(el("p",err+(hits.length?"Antippen zum Einstellen:":"Kein Treffer. Du kannst selbst eintragen.")));
+  for(const h of hits)out.append(el("button",[h.title,h.author,h.year].filter(Boolean).join(" · "),{onclick:()=>edit(keep?{...h,series:keep}:h,true)}));
+  const t=el("input","",{placeholder:"Titel",value:num?"":v}),a=el("input","",{placeholder:"Autor (freiwillig)"});
+  out.append(t,a,el("button","So ins Regal stellen",{onclick:()=>{if(t.value.trim()){const m=insert({title:t.value.trim(),author:a.value.trim(),isbn});manual();body.prepend(el("p",m))}}}))};
+ i.onkeydown=e=>{if(e.key==="Enter")go()};add(i,el("button","Suchen",{onclick:go}),out);if(value)go();else i.focus()
+}
+async function scan(){
+ if(!("BarcodeDetector" in window)){manual();body.prepend(el("p","Dieser Browser kann nicht scannen. Tippe die Nummer ein."));return}
+ open("Dauerscan");keepField();const v=el("video","",{muted:true,playsInline:true}),log=el("div","",{className:"col"});add(v,log);
+ try{const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
+  if(!v.isConnected||!dlg.open){s.getTracks().forEach(t=>t.stop());return}
+  stream=s;v.srcObject=s;await v.play();const d=new BarcodeDetector({formats:["ean_13"]}),seen=new Set();
+  while(stream===s){const r=await d.detect(v).catch(()=>[]);const c=r.find(x=>/^97[89]/.test(x.rawValue))?.rawValue;
+   if(c&&!seen.has(c)){seen.add(c);const line=el("p","Suche "+c+" …");log.prepend(line);
+    try{const hit=await lookup(c);if(stream!==s)return;
+     line.textContent=insert(hit&&hit.title?hit:{title:"Unbekannt "+c,isbn:c});navigator.vibrate?.(80)}
+    catch(e){line.textContent="Suche fehlgeschlagen, bitte noch einmal scannen.";seen.delete(c)}}
+   await new Promise(f=>setTimeout(f,400))}
+ }catch(e){manual();body.prepend(el("p","Kamera nicht verfügbar ("+e.name+"). "+(e.name==="NotAllowedError"?"Erlaube die Kamera in den Website-Einstellungen des Browsers.":"")))}
+}
+$id("scan").onclick=scan;$id("type").onclick=()=>manual();$id("q").oninput=$id("sort").onchange=render;
+$id("menu").onclick=()=>{open("Menü");const f=el("input","",{type:"file",accept:".json",hidden:true});
+ f.onchange=async()=>{try{const d=JSON.parse(await f.files[0].text());if(!Array.isArray(d)||!d.every(b=>b&&typeof b.title==="string"))throw 0;
+  if(confirm(`Regal durch ${d.length} Bücher ersetzen?`)){books=d;locked=false;save();dlg.close()}}catch(e){alert("Das ist keine passende Sicherung.")}};
+ add(el("p",books.length+" Bücher"),el("button","Sicherung speichern",{onclick:()=>{const a=el("a","",{href:URL.createObjectURL(new Blob([JSON.stringify(books)],{type:"application/json"})),download:"mein-regal.json"});a.click()}}),
+ el("button","Sicherung laden",{onclick:()=>f.click()}),f)};
+$id("view").onchange=render;
+$id("pick").onclick=()=>{picked=picked?null:new Set();render()};
+$id("assign").onclick=()=>{if(!picked.size)return;open("Serie zuordnen");const i=el("input","",{placeholder:"Serienname (leer = aus Serie entfernen)"});add(i);suggest(i,"series");
+ add(el("button","Zuordnen",{className:"main",onclick:()=>{const n=i.value.trim();picked.forEach(b=>{if(b.series!==n){b.series=n;b.volume="";delete b.guess}});picked=null;save();dlg.close()}}))};
+render();
+</script></body></html>
